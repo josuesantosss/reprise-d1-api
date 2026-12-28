@@ -1,0 +1,11 @@
+name = "banda-reprise-d1-api"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+WEBAPP_URL = "https://josuesantosss.github.io/reprise/"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "banda_reprise_db"
+database_id = "d1f26974-1092-4779-8e02-a816635413b2"
