@@ -1021,23 +1021,89 @@ async function rotearAcao(env, action, token, data) {
     }
     case "consultarRotaReuniao": {
       exigirPerfil(u, PERFIS_REUNIOES);
+      const origemCEP = "14700-425";
       const cidade = String(p.cidade || "").trim();
       const cep = String(p.cep || "").trim();
+      const destino = [p.rua, p.numero, p.bairro, cidade, p.estado, cep, p.pais || "Brasil"]
+        .filter(Boolean)
+        .join(", ");
+
       const ehForaBebedouro = cidade && !/bebedouro/i.test(cidade);
+      const mapsKey = String(env.GOOGLE_MAPS_API_KEY || "").trim();
+
+      if (!mapsKey) {
+        return jsonResp({
+          ok: false,
+          erro: "Configure o secret GOOGLE_MAPS_API_KEY no Worker para calcular distância e pedágios."
+        }, 400);
+      }
+
+      const bodyRota = {
+        origin: { address: `${origemCEP}, Bebedouro, SP, Brasil` },
+        destination: { address: destino },
+        travelMode: "DRIVE",
+        routingPreference: "TRAFFIC_AWARE",
+        extraComputations: ["TOLLS"],
+        languageCode: "pt-BR",
+        units: "METRIC"
+      };
+
+      const respRota = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": mapsKey,
+          "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.travelAdvisory.tollInfo"
+        },
+        body: JSON.stringify(bodyRota)
+      });
+
+      if (!respRota.ok) {
+        const erroTxt = await respRota.text();
+        throw new Error(`Erro na Google Routes API (${respRota.status}): ${erroTxt}`);
+      }
+
+      const dataRota = await respRota.json();
+      const rotaApi = dataRota.routes && dataRota.routes[0];
+      if (!rotaApi) {
+        throw new Error("Nenhuma rota encontrada para o endereço/CEP informado.");
+      }
+
+      const distKmIda = Number(((rotaApi.distanceMeters || 0) / 1000).toFixed(1));
+      const distKmIdaVolta = Number((distKmIda * 2).toFixed(1));
+
+      const durSegIda = parseInt(String(rotaApi.duration || "0s").replace("s", ""), 10) || 0;
+      const formatarTempo = (seg) => {
+        const minTotal = Math.round(seg / 60);
+        const h = Math.floor(minTotal / 60);
+        const m = minTotal % 60;
+        return h > 0 ? `${h}h ${m}min` : `${m}min`;
+      };
+
+      const tollInfo = rotaApi.travelAdvisory && rotaApi.travelAdvisory.tollInfo;
+      const precoPedagioObj = tollInfo && tollInfo.estimatedPrice && tollInfo.estimatedPrice[0];
+      const valorPedagioIda = precoPedagioObj
+        ? Number(precoPedagioObj.units || 0) + Number((precoPedagioObj.nanos || 0) / 1e9)
+        : 0;
+      const valorPedagioIdaVolta = Number((valorPedagioIda * 2).toFixed(2));
+      const temPedagio = valorPedagioIda > 0;
+
       res = {
         ok: true,
         rota: {
-          origemCEP: "14700-425",
-          destino: [p.rua, p.numero, p.bairro, cidade, p.estado, cep].filter(Boolean).join(", "),
-          distanciaKmIda: 0,
-          distanciaKmIdaVolta: 0,
-          tempoViagemIda: ehForaBebedouro ? "A confirmar (+30min)" : "A confirmar",
-          tempoViagemIdaVolta: "A confirmar",
-          temPedagio: false,
+          origemCEP,
+          destino,
+          distanciaKmIda: distKmIda,
+          distanciaKmIdaVolta: distKmIdaVolta,
+          tempoViagemIda: formatarTempo(durSegIda) + (ehForaBebedouro ? " (+30min trânsito)" : ""),
+          tempoViagemIdaVolta: formatarTempo(durSegIda * 2),
+          temPedagio,
           qtdPedagiosIda: 0,
           qtdPedagiosIdaVolta: 0,
-          valorPedagioIdaVolta: 0,
-          detalhePedagio: "Estimativa manual / configurar provedor de rotas no Worker"
+          valorPedagioIdaVolta,
+          detalhePedagio: temPedagio
+            ? "Estimativa automática Google Routes API"
+            : "Sem pedágio informado pela rota"
         }
       };
       break;
