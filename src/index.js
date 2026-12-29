@@ -1027,7 +1027,7 @@ async function rotearAcao(env, action, token, data) {
       res = {
         ok: true,
         rota: {
-          origemCEP: "14700-000",
+          origemCEP: "14700-425",
           destino: [p.rua, p.numero, p.bairro, cidade, p.estado, cep].filter(Boolean).join(", "),
           distanciaKmIda: 0,
           distanciaKmIdaVolta: 0,
