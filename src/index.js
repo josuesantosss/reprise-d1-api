@@ -1032,10 +1032,10 @@ async function rotearAcao(env, action, token, data) {
       const mapsKey = String(env.GOOGLE_MAPS_API_KEY || "").trim();
 
       if (!mapsKey) {
-        return jsonResp({
+        return {
           ok: false,
           erro: "Configure o secret GOOGLE_MAPS_API_KEY no Worker para calcular distância e pedágios."
-        }, 400);
+        };
       }
 
       const bodyRota = {
