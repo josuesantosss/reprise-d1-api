@@ -1,6 +1,6 @@
 /* ============================================================================
 - CLOUDFLARE WORKER — BANDA REPRISE (src/index.js)
-- Backend D1 (SQLite) + Rotas /api e /ics + OneSignal Push v16
+- Backend D1 (SQLite) + Rotas /api e /ics + Rotas/Pedágios OSM + OneSignal v16
 - ============================================================================ */
 
 const CORS_HEADERS = {
@@ -11,6 +11,9 @@ const CORS_HEADERS = {
 };
 
 const TIMEZONE_SP = "America/Sao_Paulo";
+const ORIGEM_FIXA_REUNIAO_CEP = "14700-425";
+const OSM_USER_AGENT = "BandaRepriseWebApp/4.0 (contato@bandareprise.com.br)";
+
 const PERFIS_PRODUTORES = ["master", "produtor_evento", "produtor_musical"];
 const PERFIS_EQUIPES = ["master", "produtor_evento", "produtor_organizacional"];
 const PERFIS_REUNIOES = ["master", "produtor_evento", "produtor_organizacional"];
@@ -164,6 +167,17 @@ function extrairEstruturaBateriaDeObs(obs) {
   return m ? normalizarEstruturaBateria(m[1]) : "";
 }
 
+function sanitizarObservacoesParaUsuario(obsRaw, podeVerDetalhesInternos) {
+  const texto = String(obsRaw || "").trim();
+  if (!texto || podeVerDetalhesInternos) return texto;
+  return texto
+    .split(/\s*\|\s*/)
+    .map(p => p.trim())
+    .filter(p => p && !/^(alimenta[cç][aã]o|forma[cç][aã]o|pagamento|contrato|dura[cç][aã]o)\s*:/i.test(p))
+    .join(" | ")
+    .trim();
+}
+
 function parseParticipantesIDs(val) {
   if (Array.isArray(val)) return val.map(x => String(x || "").trim()).filter(Boolean);
   return String(val || "").split(",").map(x => x.trim()).filter(Boolean);
@@ -183,6 +197,215 @@ function exigirPerfil(usuario, permitidos) {
     throw new Error(`Acesso negado para o perfil "${usuario.Perfil}".`);
   }
 }
+
+/* ============================================================================
+- MOTOR DE ROTAS E PEDÁGIOS GRATUITO (ViaCEP + Nominatim + OSRM + Overpass)
+- ============================================================================ */
+
+function decodificarPolyline(encoded) {
+  const pontos = [];
+  let index = 0, lat = 0, lng = 0;
+  while (index < encoded.length) {
+    let b, shift = 0, result = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+
+    shift = 0;
+    result = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lng += (result & 1) ? ~(result >> 1) : (result >> 1);
+
+    pontos.push([lat / 1e5, lng / 1e5]);
+  }
+  return pontos;
+}
+
+function distanciaMetros(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function formatarDuracaoSegundos(segundos) {
+  const totalMin = Math.max(1, Math.round(Number(segundos || 0) / 60));
+  const horas = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (horas > 0 && mins > 0) return `${horas}h ${mins}min`;
+  if (horas > 0) return `${horas}h`;
+  return `${mins}min`;
+}
+
+async function geocodificarLocalBrasil(entrada) {
+  const bruto = String(entrada || "").trim();
+  if (!bruto) return null;
+
+  const candidatos = [];
+  const cepMatch = bruto.match(/\b(\d{5})-?(\d{3})\b/);
+
+  if (cepMatch) {
+    const cepDigits = cepMatch[1] + cepMatch[2];
+    try {
+      const rCep = await fetch(`https://viacep.com.br/ws/${cepDigits}/json/`);
+      if (rCep.ok) {
+        const j = await rCep.json();
+        if (!j.erro) {
+          const endRua = [j.logradouro, j.bairro, j.localidade, j.uf, "Brasil"].filter(Boolean).join(", ");
+          const endCidade = [j.localidade, j.uf, "Brasil"].filter(Boolean).join(", ");
+          if (endRua) candidatos.push(endRua);
+          if (endCidade && endCidade !== endRua) candidatos.push(endCidade);
+        }
+      }
+    } catch (e) {}
+  }
+
+  candidatos.push(bruto.toLowerCase().includes("brasil") ? bruto : `${bruto}, Brasil`);
+
+  for (const q of candidatos) {
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(q)}`;
+      const resp = await fetch(url, {
+        headers: {
+          "User-Agent": OSM_USER_AGENT,
+          "Accept-Language": "pt-BR,pt;q=0.9"
+        }
+      });
+      if (!resp.ok) continue;
+      const lista = await resp.json();
+      if (Array.isArray(lista) && lista.length > 0) {
+        return {
+          lat: Number(lista[0].lat),
+          lon: Number(lista[0].lon),
+          endereco: String(lista[0].display_name || q)
+        };
+      }
+    } catch (e) {}
+  }
+
+  return null;
+}
+
+async function detectarPedagiosOverpass(pontosRota, cfg) {
+  const valorMedioPraca = parseNumero(cfg.VALOR_MEDIO_PRACA_PEDAGIO, 11.80);
+  if (!Array.isArray(pontosRota) || pontosRota.length < 2) {
+    return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Sem pedágio na rota" };
+  }
+
+  let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
+  for (const pt of pontosRota) {
+    if (pt[0] < minLat) minLat = pt[0];
+    if (pt[0] > maxLat) maxLat = pt[0];
+    if (pt[1] < minLng) minLng = pt[1];
+    if (pt[1] > maxLng) maxLng = pt[1];
+  }
+
+  if ((maxLat - minLat) > 6 || (maxLng - minLng) > 6) {
+    return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Rota muito longa para consulta automática de praças" };
+  }
+
+  try {
+    const bbox = `${(minLat - 0.02).toFixed(4)},${(minLng - 0.02).toFixed(4)},${(maxLat + 0.02).toFixed(4)},${(maxLng + 0.02).toFixed(4)}`;
+    const query = `[out:json][timeout:10];node["barrier"="toll_booth"](${bbox});out;`;
+    const resp = await fetch("https://overpass-api.de/api/interpreter", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        "User-Agent": OSM_USER_AGENT
+      },
+      body: "data=" + encodeURIComponent(query)
+    });
+
+    if (!resp.ok) {
+      return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Consulta de praças indisponível no momento" };
+    }
+
+    const json = await resp.json();
+    const elementos = Array.isArray(json.elements) ? json.elements : [];
+
+    const amostra = [];
+    const passo = Math.max(1, Math.floor(pontosRota.length / 120));
+    for (let i = 0; i < pontosRota.length; i += passo) amostra.push(pontosRota[i]);
+    amostra.push(pontosRota[pontosRota.length - 1]);
+
+    const pracasEncontradas = [];
+    for (const el of elementos) {
+      const pertoDaRota = amostra.some(pt => distanciaMetros(el.lat, el.lon, pt[0], pt[1]) <= 250);
+      if (pertoDaRota) {
+        const jaContada = pracasEncontradas.some(pr => distanciaMetros(el.lat, el.lon, pr.lat, pr.lon) <= 750);
+        if (!jaContada) pracasEncontradas.push({ lat: el.lat, lon: el.lon });
+      }
+    }
+
+    const pracasIda = pracasEncontradas.length;
+    if (pracasIda > 0) {
+      const valorIdaVolta = Number((pracasIda * 2 * valorMedioPraca).toFixed(2));
+      return {
+        temPedagio: true,
+        pracasIda,
+        valorIdaVolta,
+        detalhe: `${pracasIda} praça(s)/trecho via OSM (R$ ${valorMedioPraca.toFixed(2).replace(".", ",")}/praça)`
+      };
+    }
+  } catch (e) {}
+
+  return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Sem pedágio na rota" };
+}
+
+async function calcularRotaEntreLocais(origemTexto, destinoTexto, cfg) {
+  const [orig, dest] = await Promise.all([
+    geocodificarLocalBrasil(origemTexto),
+    geocodificarLocalBrasil(destinoTexto)
+  ]);
+
+  if (!orig) throw new Error(`Não foi possível localizar a origem "${origemTexto}".`);
+  if (!dest) throw new Error(`Não foi possível localizar o destino "${destinoTexto}".`);
+
+  const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${orig.lon},${orig.lat};${dest.lon},${dest.lat}?overview=full&geometries=polyline`;
+  const respOsrm = await fetch(osrmUrl, {
+    headers: { "User-Agent": OSM_USER_AGENT }
+  });
+
+  if (!respOsrm.ok) {
+    throw new Error(`Erro ao consultar rota (OSRM HTTP ${respOsrm.status}).`);
+  }
+
+  const dataOsrm = await respOsrm.json();
+  const rota = dataOsrm.routes && dataOsrm.routes[0];
+  if (!rota) {
+    throw new Error("Nenhuma rota rodoviária encontrada entre origem e destino.");
+  }
+
+  const distKmIda = Number(((rota.distance || 0) / 1000).toFixed(1));
+  const durSegIda = Number(rota.duration || 0);
+  const pontos = rota.geometry ? decodificarPolyline(rota.geometry) : [];
+  const infoPedagio = await detectarPedagiosOverpass(pontos, cfg);
+
+  return {
+    origemEndereco: orig.endereco,
+    destinoEndereco: dest.endereco,
+    distanciaKmIda: distKmIda,
+    distanciaKmIdaVolta: Number((distKmIda * 2).toFixed(1)),
+    durSegIda,
+    tempoViagemIda: formatarDuracaoSegundos(durSegIda),
+    tempoViagemIdaVolta: formatarDuracaoSegundos(durSegIda * 2),
+    infoPedagio
+  };
+}
+
+/* ============================================================================
+- SCHEMA D1, SYNC E ONESIGNAL
+- ============================================================================ */
 
 async function garantirSchemaBase(db) {
   await db.batch([
@@ -356,6 +579,10 @@ async function garantirSchemaBase(db) {
     db.prepare(`CREATE TABLE IF NOT EXISTS sync_versoes (
       aba TEXT PRIMARY KEY,
       versao INTEGER NOT NULL
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS push_lembretes (
+      chave TEXT PRIMARY KEY,
+      enviado_em INTEGER NOT NULL
     )`)
   ]);
 
@@ -466,6 +693,7 @@ async function listarEventos(db, filtros, usuario, escalasPre = null) {
   const perfil = String(usuario.Perfil || "").trim();
   const ehOrg = perfil === "produtor_organizacional";
   const ehGestor = ["master", "produtor_evento"].includes(perfil);
+  const podeVerDetalhesInternos = ehGestor || ehOrg;
   const ehMaster = perfil === "master";
   const uid = String(usuario.ID || "").trim();
   const escalas = escalasPre || await mapearEscalasUsuario(db, uid);
@@ -491,7 +719,7 @@ async function listarEventos(db, filtros, usuario, escalasPre = null) {
       Horario_Inicio_Evento: String(ev.horario_inicio_evento || ""),
       Cache_Total: ehGestor ? parseNumero(ev.cache_total, 0) : 0,
       Status: String(ev.status || "Confirmado"),
-      Observacoes: String(ev.observacoes || ""),
+      Observacoes: sanitizarObservacoesParaUsuario(ev.observacoes, podeVerDetalhesInternos),
       Participantes_IDs: partIds,
       Participo: participo,
       Eh_Evento_Usuario: false,
@@ -687,6 +915,10 @@ async function obterBootstrap(db, usuario) {
   return payload;
 }
 
+/* ============================================================================
+- ROTEADOR DE AÇÕES (/api)
+- ============================================================================ */
+
 async function rotearAcao(env, action, token, data) {
   const db = env.DB;
   await garantirSchemaBase(db);
@@ -861,8 +1093,12 @@ async function rotearAcao(env, action, token, data) {
     }
     case "atualizarStatusSugestao": {
       exigirPerfil(u, ["master"]);
-      await db.prepare("UPDATE eventos_sugeridos SET status = ? WHERE id_sugestao = ?").bind(p.status, p.idSugestao).run();
-      res = { ok: true, mensagem: `Status atualizado para "${p.status}".` };
+      const st = String(p.status || "").trim();
+      if (!["Adicionado", "Pendente", "Aprovado", "Arquivado"].includes(st)) {
+        return { ok: false, erro: "Status inválido." };
+      }
+      await db.prepare("UPDATE eventos_sugeridos SET status = ? WHERE id_sugestao = ?").bind(st, p.idSugestao).run();
+      res = { ok: true, mensagem: `Status atualizado para "${st}".` };
       break;
     }
     case "deletarSugestaoEvento": {
@@ -892,6 +1128,16 @@ async function rotearAcao(env, action, token, data) {
       const lista = Array.isArray(p.usuarios) ? p.usuarios : [];
       if (!["1", "2", "3"].includes(num)) return { ok: false, erro: "Equipe inválida." };
       if (num === "1" && !lista.length) return { ok: false, erro: "A Equipe 1 é obrigatória." };
+
+      const outras = await db.prepare("SELECT equipe, musico_id FROM equipes WHERE id_evento = ? AND equipe != ?")
+        .bind(p.idEvento, num).all();
+      const conflitos = (outras.results || [])
+        .filter(r => lista.includes(r.musico_id))
+        .map(r => `${r.musico_id} (já na Equipe ${r.equipe})`);
+      if (conflitos.length > 0) {
+        return { ok: false, erro: `Conflito de equipe: ${conflitos.join(", ")}` };
+      }
+
       const h = p.horarios || {};
       const stmts = [db.prepare("DELETE FROM equipes WHERE id_evento = ? AND equipe = ?").bind(p.idEvento, num)];
       for (const uid of lista) {
@@ -909,6 +1155,18 @@ async function rotearAcao(env, action, token, data) {
       const ep = p.equipesPayload || {};
       const eq1 = (ep["1"] && ep["1"].usuarios) || [];
       if (!eq1.length) return { ok: false, erro: "A Equipe 1 é obrigatória." };
+
+      const usados = {};
+      for (const num of ["1", "2", "3"]) {
+        const lista = (ep[num] && ep[num].usuarios) || [];
+        for (const uid of lista) {
+          if (usados[uid]) {
+            return { ok: false, erro: `Usuário duplicado entre Equipe ${usados[uid]} e Equipe ${num}.` };
+          }
+          usados[uid] = num;
+        }
+      }
+
       const stmts = [db.prepare("DELETE FROM equipes WHERE id_evento = ?").bind(p.idEvento)];
       for (const num of ["1", "2", "3"]) {
         const bloco = ep[num] || { usuarios: [], horarios: {} };
@@ -994,116 +1252,133 @@ async function rotearAcao(env, action, token, data) {
     case "consultarDespesasPreview":
     case "calcularDespesas": {
       exigirPerfil(u, ["master", "produtor_evento"]);
+      const destinoCEP = String(p.destinoCEP || "").trim();
+      if (!destinoCEP) return { ok: false, erro: "Informe o CEP ou endereço de destino." };
+      if (action === "calcularDespesas" && !p.idEvento) {
+        return { ok: false, erro: "Selecione um evento para salvar." };
+      }
+
       const cfg = await lerConfig(db);
-      const veiculos = Array.isArray(p.veiculos) && p.veiculos.length ? p.veiculos.slice(0, 3) : [{ numero: 1, nome: "Carro 1" }];
-      let totalGas = 0, totalPed = 0;
-      const carros = veiculos.map((v, i) => {
+      const veiculos = Array.isArray(p.veiculos) && p.veiculos.length
+        ? p.veiculos.slice(0, 3)
+        : [{ numero: 1, nome: "Carro 1", origemCEP: p.origemCEP }];
+      const carro1 = veiculos[0];
+      if (!carro1 || !String(carro1.origemCEP || "").trim()) {
+        return { ok: false, erro: "Informe o CEP ou endereço de origem do Carro 1." };
+      }
+
+      const cacheRotas = {};
+      let totalGas = 0;
+      let totalPed = 0;
+      const carros = [];
+      const linhasObs = [];
+
+      for (let i = 0; i < veiculos.length; i++) {
+        const v = veiculos[i];
+        const num = Number(v.numero || i + 1);
+        const nomeCarro = String(v.nome || `Carro ${num}`).trim();
+        const origemBruta = String(v.origemCEP || carro1.origemCEP || "").trim();
         const preco = parseNumero(v.precoCombustivel, parseNumero(cfg.PRECO_GASOLINA, 6.1));
         const consumo = Math.max(1, parseNumero(v.consumoKmL, parseNumero(cfg.CONSUMO_KM_L, 9.5)));
-        const ped = parseNumero(v.pedagioManual, 0);
-        const km = 0;
-        const gas = 0;
+
+        const chaveRota = `${origemBruta.toLowerCase()}||${destinoCEP.toLowerCase()}`;
+        if (!cacheRotas[chaveRota]) {
+          cacheRotas[chaveRota] = await calcularRotaEntreLocais(origemBruta, destinoCEP, cfg);
+        }
+        const rotaInfo = cacheRotas[chaveRota];
+
+        const litros = Number((rotaInfo.distanciaKmIdaVolta / consumo).toFixed(2));
+        const gas = Number((litros * preco).toFixed(2));
+        const temManual = v.pedagioManual !== undefined && v.pedagioManual !== null && String(v.pedagioManual).trim() !== "" && Number(v.pedagioManual) > 0;
+        const ped = temManual
+          ? Number(parseNumero(v.pedagioManual, 0).toFixed(2))
+          : rotaInfo.infoPedagio.valorIdaVolta;
+
         totalGas += gas;
         totalPed += ped;
-        return { numero: v.numero || i + 1, nome: v.nome || `Carro ${i + 1}`, distanciaIdaVolta: km, litros: 0, precoCombustivel: preco, consumoKmL: consumo, gasolina: gas, pedagio: ped, subtotal: ped };
-      });
-      const hotel = parseNumero(p.hotel, 0);
+
+        carros.push({
+          numero: num,
+          nome: nomeCarro,
+          origemEnd: rotaInfo.origemEndereco,
+          distanciaIdaVolta: rotaInfo.distanciaKmIdaVolta,
+          litros,
+          precoCombustivel: preco,
+          consumoKmL: consumo,
+          gasolina: gas,
+          pedagio: ped,
+          detalhePedagio: temManual ? "Valor ajustado manualmente" : rotaInfo.infoPedagio.detalhe,
+          subtotal: Number((gas + ped).toFixed(2))
+        });
+
+        linhasObs.push(
+          `${nomeCarro}: ${rotaInfo.distanciaKmIdaVolta} km | ${litros} L x R$ ${preco.toFixed(2)} = R$ ${gas.toFixed(2)} | Pedágio: R$ ${ped.toFixed(2)}`
+        );
+      }
+
+      totalGas = Number(totalGas.toFixed(2));
+      totalPed = Number(totalPed.toFixed(2));
+      const hotel = Number(parseNumero(p.hotel, 0).toFixed(2));
       const total = Number((totalGas + totalPed + hotel).toFixed(2));
-      const obs = String(p.observacoes || "").trim() || `${carros.length} carro(s)`;
+      const obs = (p.observacoes ? `${String(p.observacoes).trim()} | ` : "") + `${carros.length} carro(s) | ${linhasObs.join(" || ")}`;
+
       if (action === "calcularDespesas" && p.idEvento) {
         await db.prepare(
           `INSERT INTO despesas (id_evento, gasolina, pedagio, hotel, total, observacoes) VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(id_evento) DO UPDATE SET gasolina=excluded.gasolina, pedagio=excluded.pedagio, hotel=excluded.hotel, total=excluded.total, observacoes=excluded.observacoes`
         ).bind(p.idEvento, totalGas, totalPed, hotel, total, obs).run();
       }
-      res = { ok: true, despesa: { ID_Evento: p.idEvento || "", Quantidade_Carros: carros.length, Gasolina: totalGas, Pedagio: totalPed, Hotel: hotel, Total: total, Observacoes: obs, Carros: carros } };
+
+      res = {
+        ok: true,
+        despesa: {
+          ID_Evento: p.idEvento || "",
+          Quantidade_Carros: carros.length,
+          Gasolina: totalGas,
+          Pedagio: totalPed,
+          Hotel: hotel,
+          Total: total,
+          Observacoes: obs,
+          Carros: carros
+        }
+      };
       break;
     }
     case "consultarRotaReuniao": {
       exigirPerfil(u, PERFIS_REUNIOES);
-      const origemCEP = "14700-425";
+      const origemCEP = ORIGEM_FIXA_REUNIAO_CEP;
       const cidade = String(p.cidade || "").trim();
       const cep = String(p.cep || "").trim();
-      const destino = [p.rua, p.numero, p.bairro, cidade, p.estado, cep, p.pais || "Brasil"]
-        .filter(Boolean)
-        .join(", ");
+      const partesEnd = [p.rua, p.numero, p.bairro, cidade, p.estado, cep, p.pais || "Brasil"].filter(Boolean);
+      const destinoBusca = partesEnd.join(", ");
 
+      if (!cidade && !cep) {
+        return { ok: false, erro: "Informe a cidade ou o CEP de destino para calcular a rota." };
+      }
+
+      const cfg = await lerConfig(db);
       const ehForaBebedouro = cidade && !/bebedouro/i.test(cidade);
-      const mapsKey = String(env.GOOGLE_MAPS_API_KEY || "").trim();
-
-      if (!mapsKey) {
-        return {
-          ok: false,
-          erro: "Configure o secret GOOGLE_MAPS_API_KEY no Worker para calcular distância e pedágios."
-        };
-      }
-
-      const bodyRota = {
-        origin: { address: `${origemCEP}, Bebedouro, SP, Brasil` },
-        destination: { address: destino },
-        travelMode: "DRIVE",
-        routingPreference: "TRAFFIC_AWARE",
-        extraComputations: ["TOLLS"],
-        languageCode: "pt-BR",
-        units: "METRIC"
-      };
-
-      const respRota = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Goog-Api-Key": mapsKey,
-          "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.travelAdvisory.tollInfo"
-        },
-        body: JSON.stringify(bodyRota)
-      });
-
-      if (!respRota.ok) {
-        const erroTxt = await respRota.text();
-        throw new Error(`Erro na Google Routes API (${respRota.status}): ${erroTxt}`);
-      }
-
-      const dataRota = await respRota.json();
-      const rotaApi = dataRota.routes && dataRota.routes[0];
-      if (!rotaApi) {
-        throw new Error("Nenhuma rota encontrada para o endereço/CEP informado.");
-      }
-
-      const distKmIda = Number(((rotaApi.distanceMeters || 0) / 1000).toFixed(1));
-      const distKmIdaVolta = Number((distKmIda * 2).toFixed(1));
-
-      const durSegIda = parseInt(String(rotaApi.duration || "0s").replace("s", ""), 10) || 0;
-      const formatarTempo = (seg) => {
-        const minTotal = Math.round(seg / 60);
-        const h = Math.floor(minTotal / 60);
-        const m = minTotal % 60;
-        return h > 0 ? `${h}h ${m}min` : `${m}min`;
-      };
-
-      const tollInfo = rotaApi.travelAdvisory && rotaApi.travelAdvisory.tollInfo;
-      const precoPedagioObj = tollInfo && tollInfo.estimatedPrice && tollInfo.estimatedPrice[0];
-      const valorPedagioIda = precoPedagioObj
-        ? Number(precoPedagioObj.units || 0) + Number((precoPedagioObj.nanos || 0) / 1e9)
-        : 0;
-      const valorPedagioIdaVolta = Number((valorPedagioIda * 2).toFixed(2));
-      const temPedagio = valorPedagioIda > 0;
+      const rotaInfo = await calcularRotaEntreLocais(`${origemCEP}, Bebedouro, SP`, destinoBusca, cfg);
+      const pracasIda = Number(rotaInfo.infoPedagio.pracasIda || 0);
+      const valorPedagioIdaVolta = Number(rotaInfo.infoPedagio.valorIdaVolta || 0);
 
       res = {
         ok: true,
         rota: {
           origemCEP,
-          destino,
-          distanciaKmIda: distKmIda,
-          distanciaKmIdaVolta: distKmIdaVolta,
-          tempoViagemIda: formatarTempo(durSegIda) + (ehForaBebedouro ? " (+30min trânsito)" : ""),
-          tempoViagemIdaVolta: formatarTempo(durSegIda * 2),
-          temPedagio,
-          qtdPedagiosIda: 0,
-          qtdPedagiosIdaVolta: 0,
+          origemEndereco: rotaInfo.origemEndereco,
+          destino: rotaInfo.destinoEndereco,
+          destinoEndereco: rotaInfo.destinoEndereco,
+          distanciaKmIda: rotaInfo.distanciaKmIda,
+          distanciaKmIdaVolta: rotaInfo.distanciaKmIdaVolta,
+          tempoViagemIda: rotaInfo.tempoViagemIda + (ehForaBebedouro ? " (+30min trânsito)" : ""),
+          tempoViagemIdaVolta: rotaInfo.tempoViagemIdaVolta,
+          temPedagio: Boolean(rotaInfo.infoPedagio.temPedagio),
+          qtdPedagiosIda: pracasIda,
+          qtdPedagiosIdaVolta: pracasIda * 2,
+          valorPedagioIda: Number((valorPedagioIdaVolta / 2).toFixed(2)),
           valorPedagioIdaVolta,
-          detalhePedagio: temPedagio
-            ? "Estimativa automática Google Routes API"
-            : "Sem pedágio informado pela rota"
+          detalhePedagio: rotaInfo.infoPedagio.detalhe || ""
         }
       };
       break;
@@ -1457,6 +1732,10 @@ async function rotearAcao(env, action, token, data) {
   return res;
 }
 
+/* ============================================================================
+- ROTA /ics (CALENDÁRIO APPLE / OUTLOOK)
+- ============================================================================ */
+
 function responderICS(url) {
   const p = url.searchParams;
   const start = String(p.get("start") || "").trim();
@@ -1499,6 +1778,137 @@ function responderICS(url) {
   });
 }
 
+/* ============================================================================
+- GATILHOS AUTOMÁTICOS (CLOUDFLARE CRON TRIGGERS)
+- ============================================================================ */
+
+async function executarLembretesScheduled(env) {
+  const db = env.DB;
+  await garantirSchemaBase(db);
+
+  const agora = new Date();
+  const agoraMs = agora.getTime();
+  const partesSP = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIMEZONE_SP,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(agora);
+
+  const mapa = {};
+  for (const pt of partesSP) mapa[pt.type] = pt.value;
+  const hojeISO = `${mapa.year}-${mapa.month}-${mapa.day}`;
+  const horaAtualNum = Number(mapa.hour || 0);
+  const ehQuarta = String(mapa.weekday || "").toLowerCase().startsWith("wed");
+
+  // 1) Resumo semanal toda quarta-feira por volta das 14h (SP)
+  if (ehQuarta && horaAtualNum === 14) {
+    const chaveSem = `SEMANA_QUA::${hojeISO}`;
+    const jaSem = await db.prepare("SELECT chave FROM push_lembretes WHERE chave = ?").bind(chaveSem).first();
+    if (!jaSem) {
+      const dtBase = new Date(`${hojeISO}T12:00:00-03:00`);
+      const dtDom = new Date(dtBase.getTime() + 4 * 86400000);
+      const domISO = dtDom.toISOString().slice(0, 10);
+
+      const evRows = await db.prepare(
+        "SELECT * FROM agenda WHERE LOWER(status) = 'confirmado' AND data >= ? AND data <= ? ORDER BY data ASC"
+      ).bind(hojeISO, domISO).all();
+
+      const lista = evRows.results || [];
+      if (lista.length > 0) {
+        const linhas = lista.map(ev => {
+          const d = String(ev.data || "").slice(5, 10).split("-").reverse().join("/");
+          const hShow = ev.horario_show_banda || ev.horario_show_acustico || "";
+          return `• ${d} — ${ev.local} (${ev.cidade})${hShow ? " • " + hShow : ""}`;
+        });
+        const resPush = await dispararOneSignal(
+          env,
+          `Agenda da semana (${lista.length} ${lista.length === 1 ? "show" : "shows"}) — Banda Reprise`,
+          linhas.join("\n")
+        );
+        if (resPush && resPush.ok) {
+          await db.prepare("INSERT OR REPLACE INTO push_lembretes (chave, enviado_em) VALUES (?, ?)").bind(chaveSem, agoraMs).run();
+        }
+      }
+    }
+  }
+
+  // 2) Lembrete 5h antes do evento (todos) e 3h antes da saída (Equipe 1)
+  const dtAmanhã = new Date(new Date(`${hojeISO}T12:00:00-03:00`).getTime() + 2 * 86400000).toISOString().slice(0, 10);
+  const dtOntem = new Date(new Date(`${hojeISO}T12:00:00-03:00`).getTime() - 86400000).toISOString().slice(0, 10);
+
+  const evsProximos = await db.prepare(
+    "SELECT * FROM agenda WHERE LOWER(status) = 'confirmado' AND data >= ? AND data <= ?"
+  ).bind(dtOntem, dtAmanhã).all();
+
+  const eq1Rows = await db.prepare("SELECT * FROM equipes WHERE equipe = '1'").all();
+  const eq1PorEvento = {};
+  for (const eq of (eq1Rows.results || [])) {
+    const h = String(eq.horario_saida || "").trim();
+    if (!h) continue;
+    if (!eq1PorEvento[eq.id_evento]) eq1PorEvento[eq.id_evento] = {};
+    if (!eq1PorEvento[eq.id_evento][h]) eq1PorEvento[eq.id_evento][h] = [];
+    eq1PorEvento[eq.id_evento][h].push(eq.musico_id);
+  }
+
+  for (const ev of (evsProximos.results || [])) {
+    const dataISO = String(ev.data || "").slice(0, 10);
+    const hRef = ev.horario_inicio_evento || ev.horario_show_banda || ev.horario_show_acustico || "";
+    const mRef = String(hRef).match(/^(\d{1,2}):(\d{2})/);
+    const dtEvento = mRef ? new Date(`${dataISO}T${mRef[1].padStart(2, "0")}:${mRef[2]}:00-03:00`) : null;
+
+    if (dtEvento) {
+      const diffMin = (dtEvento.getTime() - agoraMs) / 60000;
+      if (diffMin >= 270 && diffMin <= 305) {
+        const chave5h = `EVT5H::${ev.id_evento}::${dataISO}`;
+        const ja5h = await db.prepare("SELECT chave FROM push_lembretes WHERE chave = ?").bind(chave5h).first();
+        if (!ja5h) {
+          const r5 = await dispararOneSignal(
+            env,
+            `Show em 5h — ${ev.cidade || ev.local}`,
+            `${ev.local} (${ev.cidade}) às ${hRef}.`
+          );
+          if (r5 && r5.ok) {
+            await db.prepare("INSERT OR REPLACE INTO push_lembretes (chave, enviado_em) VALUES (?, ?)").bind(chave5h, agoraMs).run();
+          }
+        }
+      }
+    }
+
+    const gruposEq1 = eq1PorEvento[ev.id_evento];
+    if (gruposEq1) {
+      for (const [horaSaida, idsEq1] of Object.entries(gruposEq1)) {
+        const mS = horaSaida.match(/^(\d{1,2}):(\d{2})/);
+        if (!mS || !idsEq1.length) continue;
+        let dtSaida = new Date(`${dataISO}T${mS[1].padStart(2, "0")}:${mS[2]}:00-03:00`);
+        if (dtEvento && dtSaida.getTime() > dtEvento.getTime()) {
+          dtSaida = new Date(dtSaida.getTime() - 86400000);
+        }
+        const diffSaida = (dtSaida.getTime() - agoraMs) / 60000;
+        if (diffSaida >= 150 && diffSaida <= 185) {
+          const chave3h = `EQ1_3H::${ev.id_evento}::${horaSaida}`;
+          const ja3h = await db.prepare("SELECT chave FROM push_lembretes WHERE chave = ?").bind(chave3h).first();
+          if (!ja3h) {
+            const r3 = await dispararOneSignal(
+              env,
+              `Saída em 3h (Equipe 1) — ${ev.cidade || ev.local}`,
+              `Saída às ${horaSaida} | ${ev.local} (${ev.cidade}).`,
+              idsEq1
+            );
+            if (r3 && r3.ok) {
+              await db.prepare("INSERT OR REPLACE INTO push_lembretes (chave, enviado_em) VALUES (?, ?)").bind(chave3h, agoraMs).run();
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -1521,5 +1931,9 @@ export default {
     }
 
     return jsonResp({ ok: true, servico: "Banda Reprise D1 API", rotas: ["/api", "/ics"] });
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(executarLembretesScheduled(env));
   }
 };
