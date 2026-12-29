@@ -1,7 +1,7 @@
 /* ============================================================================
- * CLOUDFLARE WORKER — BANDA REPRISE (src/index.js)
- * Backend D1 (SQLite) + Rotas /api e /ics + OneSignal Push v16
- * ============================================================================ */
+- CLOUDFLARE WORKER — BANDA REPRISE (src/index.js)
+- Backend D1 (SQLite) + Rotas /api e /ics + OneSignal Push v16
+- ============================================================================ */
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -46,6 +46,7 @@ const INVALIDACAO_ABAS_POR_ACAO = {
   salvarReuniao: ["REUNIOES"],
   salvarSub: ["SUBS"],
   salvarCache: ["USUARIOS", "CACHE_ADICIONAIS"],
+  uploadArquivo: ["ARQUIVOS"],
   enviarComunicado: ["COMUNICADOS"],
   deletarComunicado: ["COMUNICADOS"],
   registrarPagamento: ["PAGAMENTOS"],
@@ -56,10 +57,12 @@ const INVALIDACAO_ABAS_POR_ACAO = {
   deletarSugestaoEvento: ["EVENTOS_SUGERIDOS"],
   registrarVisto: ["VISTOS", "PAGAMENTOS"],
   salvarMesaSomCompleta: ["MESAS_SOM", "MESA_SOM_CANAL", "MESA_SOM_RETORNO"],
+  uploadCenaMesaSom: ["MESAS_SOM"],
   salvarCanalSom: ["MESAS_SOM", "MESA_SOM_CANAL"],
   salvarRetornoSom: ["MESAS_SOM", "MESA_SOM_RETORNO"],
   salvarMapaLuz: ["MAPA_PALCO_LUZ"],
   salvarCenaMesaLuz: ["CENAS_LUZ"],
+  uploadCenaMesaLuz: ["CENAS_LUZ"],
   deletarCenaMesaLuz: ["CENAS_LUZ"],
   salvarConfig: ["CONFIG"]
 };
@@ -266,6 +269,14 @@ async function garantirSchemaBase(db) {
       conteudo_html TEXT NOT NULL,
       autor TEXT NOT NULL,
       data_criacao INTEGER NOT NULL
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS arquivos (
+      id_drive TEXT PRIMARY KEY,
+      id_evento TEXT NOT NULL DEFAULT 'GERAL',
+      nome_arquivo TEXT NOT NULL,
+      url_drive TEXT NOT NULL,
+      autor TEXT NOT NULL,
+      data_upload INTEGER NOT NULL
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS comunicados (
       id_comunicado TEXT PRIMARY KEY,
@@ -578,6 +589,18 @@ async function obterBootstrap(db, usuario) {
           Minha_Montagem_Fim: ev.Minha_Montagem_Fim || "-"
         }));
 
+  const arqRows = ehOrg
+    ? { results: [] }
+    : await db.prepare("SELECT * FROM arquivos ORDER BY data_upload DESC").all();
+  const arquivos = (arqRows.results || []).map(a => ({
+    ID_Drive: a.id_drive,
+    ID_Evento: a.id_evento || "GERAL",
+    Nome_Arquivo: a.nome_arquivo,
+    URL_Drive: a.url_drive,
+    Autor: a.autor,
+    Data_Upload: a.data_upload
+  }));
+
   const comRows = await db.prepare("SELECT * FROM comunicados ORDER BY data_envio DESC").all();
   const comunicados = (comRows.results || []).map(c => ({
     ID_Comunicado: c.id_comunicado,
@@ -632,7 +655,7 @@ async function obterBootstrap(db, usuario) {
     sync: await obterSyncEstado(db),
     proximosShows,
     eventos,
-    arquivos: [],
+    arquivos,
     comunicados,
     pagamentos,
     vistos
@@ -996,6 +1019,29 @@ async function rotearAcao(env, action, token, data) {
       res = { ok: true, despesa: { ID_Evento: p.idEvento || "", Quantidade_Carros: carros.length, Gasolina: totalGas, Pedagio: totalPed, Hotel: hotel, Total: total, Observacoes: obs, Carros: carros } };
       break;
     }
+    case "consultarRotaReuniao": {
+      exigirPerfil(u, PERFIS_REUNIOES);
+      const cidade = String(p.cidade || "").trim();
+      const cep = String(p.cep || "").trim();
+      const ehForaBebedouro = cidade && !/bebedouro/i.test(cidade);
+      res = {
+        ok: true,
+        rota: {
+          origemCEP: "14700-000",
+          destino: [p.rua, p.numero, p.bairro, cidade, p.estado, cep].filter(Boolean).join(", "),
+          distanciaKmIda: 0,
+          distanciaKmIdaVolta: 0,
+          tempoViagemIda: ehForaBebedouro ? "A confirmar (+30min)" : "A confirmar",
+          tempoViagemIdaVolta: "A confirmar",
+          temPedagio: false,
+          qtdPedagiosIda: 0,
+          qtdPedagiosIdaVolta: 0,
+          valorPedagioIdaVolta: 0,
+          detalhePedagio: "Estimativa manual / configurar provedor de rotas no Worker"
+        }
+      };
+      break;
+    }
     case "salvarReuniao": {
       exigirPerfil(u, PERFIS_REUNIOES);
       await db.prepare("INSERT INTO reunioes (id_evento, data, titulo, conteudo_html, autor, data_criacao) VALUES (?, ?, ?, ?, ?, ?)")
@@ -1012,6 +1058,33 @@ async function rotearAcao(env, action, token, data) {
           ID_Evento: r.id_evento, Data: r.data, Titulo: r.titulo, Conteudo_HTML: r.conteudo_html, Autor: r.autor
         }))
       };
+      break;
+    }
+    case "listarArquivos": {
+      const rows = await db.prepare("SELECT * FROM arquivos ORDER BY data_upload DESC").all();
+      res = {
+        ok: true,
+        arquivos: (rows.results || []).map(a => ({
+          ID_Drive: a.id_drive,
+          ID_Evento: a.id_evento || "GERAL",
+          Nome_Arquivo: a.nome_arquivo,
+          URL_Drive: a.url_drive,
+          Autor: a.autor,
+          Data_Upload: a.data_upload
+        }))
+      };
+      break;
+    }
+    case "uploadArquivo": {
+      exigirPerfil(u, PERFIS_PRODUTORES);
+      const nome = String(p.nome || "arquivo").trim();
+      const idDrive = gerarId("ARQ");
+      const urlDrive = String(p.urlDrive || "").trim();
+      await db.prepare(
+        `INSERT INTO arquivos (id_drive, id_evento, nome_arquivo, url_drive, autor, data_upload)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).bind(idDrive, p.idEvento || "GERAL", nome, urlDrive, u.Nome, Date.now()).run();
+      res = { ok: true, idDrive, mensagem: "Arquivo registrado com sucesso." };
       break;
     }
     case "listarContatos": {
@@ -1208,6 +1281,19 @@ async function rotearAcao(env, action, token, data) {
       res = { ok: true, mesaAtual: nome, mensagem: `Mesa "${nome}" salva com sucesso!` };
       break;
     }
+    case "uploadCenaMesaSom": {
+      exigirPerfil(u, ["master", "tecnico_som"]);
+      const nomeMesa = String(p.nomeMesa || "PreSonus StudioLive 32R").trim();
+      const cenaNome = String(p.cenaNome || "cena").trim();
+      const agora = Date.now();
+      await db.prepare(
+        `INSERT INTO mesas_som (nome_mesa, canais_json, retornos_json, atualizado_em, cena_nome, cena_url, cena_id_drive, cena_data)
+         VALUES (?, '[]', '[]', ?, ?, '', '', ?)
+         ON CONFLICT(nome_mesa) DO UPDATE SET cena_nome = excluded.cena_nome, cena_data = excluded.cena_data, atualizado_em = excluded.atualizado_em`
+      ).bind(nomeMesa, agora, cenaNome, agora).run();
+      res = { ok: true, mensagem: `Cena "${cenaNome}" vinculada à mesa ${nomeMesa}.` };
+      break;
+    }
     case "salvarCanalSom":
     case "salvarRetornoSom": {
       exigirPerfil(u, ["master", "tecnico_som"]);
@@ -1264,6 +1350,19 @@ async function rotearAcao(env, action, token, data) {
          cena_data=excluded.cena_data, autor=excluded.autor`
       ).bind(id, p.idEvento || "GERAL", p.nomeMesa, p.cenaNome || "", Date.now(), u.Nome).run();
       res = { ok: true, idCena: id, mensagem: "Mesa de luz salva!" };
+      break;
+    }
+    case "uploadCenaMesaLuz": {
+      exigirPerfil(u, ["master", "tecnico_luz"]);
+      const idCena = String(p.idCena || gerarId("LUZMESA")).trim();
+      const nomeMesa = String(p.nomeMesa || "Console de Luz").trim();
+      const cenaNome = String(p.cenaNome || "cena").trim();
+      await db.prepare(
+        `INSERT INTO cenas_luz (id_cena, id_evento, nome_mesa, cena_nome, cena_url, cena_id_drive, cena_data, autor)
+         VALUES (?, ?, ?, ?, '', '', ?, ?)
+         ON CONFLICT(id_cena) DO UPDATE SET cena_nome = excluded.cena_nome, cena_data = excluded.cena_data, autor = excluded.autor`
+      ).bind(idCena, p.idEvento || "GERAL", nomeMesa, cenaNome, Date.now(), u.Nome).run();
+      res = { ok: true, idCena, mensagem: `Cena "${cenaNome}" vinculada ao console.` };
       break;
     }
     case "deletarCenaMesaLuz": {
