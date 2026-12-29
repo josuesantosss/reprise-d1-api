@@ -314,21 +314,77 @@ async function detectarPedagiosOverpass(pontosRota, cfg) {
     return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Rota muito longa para consulta automática de praças" };
   }
 
-  try {
-    const bbox = `${(minLat - 0.02).toFixed(4)},${(minLng - 0.02).toFixed(4)},${(maxLat + 0.02).toFixed(4)},${(maxLng + 0.02).toFixed(4)}`;
-    const query = `[out:json][timeout:10];node["barrier"="toll_booth"](${bbox});out;`;
-    const resp = await fetch("https://overpass-api.de/api/interpreter", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-        "User-Agent": OSM_USER_AGENT
-      },
-      body: "data=" + encodeURIComponent(query)
-    });
+  const bbox = `${(minLat - 0.03).toFixed(4)},${(minLng - 0.03).toFixed(4)},${(maxLat + 0.03).toFixed(4)},${(maxLng + 0.03).toFixed(4)}`;
+  const query = `[out:json][timeout:12];(node["barrier"="toll_booth"](${bbox});node["highway"="toll_gantry"](${bbox}););out;`;
 
-    if (!resp.ok) {
-      return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Consulta de praças indisponível no momento" };
+  const servidores = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter"
+  ];
+
+  let json = null;
+  let ultimoErro = "";
+
+  for (const url of servidores) {
+    try {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          "User-Agent": OSM_USER_AGENT
+        },
+        body: "data=" + encodeURIComponent(query)
+      });
+
+      if (resp.ok) {
+        json = await resp.json();
+        break;
+      } else {
+        ultimoErro = `HTTP ${resp.status}`;
+      }
+    } catch (e) {
+      ultimoErro = e.message || "Falha de conexão";
     }
+  }
+
+  if (!json) {
+    return {
+      temPedagio: false,
+      pracasIda: 0,
+      valorIdaVolta: 0,
+      detalhe: `Consulta de praças indisponível (${ultimoErro})`
+    };
+  }
+
+  const elementos = Array.isArray(json.elements) ? json.elements : [];
+
+  const amostra = [];
+  const passo = Math.max(1, Math.floor(pontosRota.length / 250));
+  for (let i = 0; i < pontosRota.length; i += passo) amostra.push(pontosRota[i]);
+  amostra.push(pontosRota[pontosRota.length - 1]);
+
+  const pracasEncontradas = [];
+  for (const el of elementos) {
+    const pertoDaRota = amostra.some(pt => distanciaMetros(el.lat, el.lon, pt[0], pt[1]) <= 400);
+    if (pertoDaRota) {
+      const jaContada = pracasEncontradas.some(pr => distanciaMetros(el.lat, el.lon, pr.lat, pr.lon) <= 1000);
+      if (!jaContada) pracasEncontradas.push({ lat: el.lat, lon: el.lon });
+    }
+  }
+
+  const pracasIda = pracasEncontradas.length;
+  if (pracasIda > 0) {
+    const valorIdaVolta = Number((pracasIda * 2 * valorMedioPraca).toFixed(2));
+    return {
+      temPedagio: true,
+      pracasIda,
+      valorIdaVolta,
+      detalhe: `${pracasIda} praça(s)/trecho via OSM (R$ ${valorMedioPraca.toFixed(2).replace(".", ",")}/praça)`
+    };
+  }
+
+  return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Sem pedágio na rota" };
+}
 
     const json = await resp.json();
     const elementos = Array.isArray(json.elements) ? json.elements : [];
