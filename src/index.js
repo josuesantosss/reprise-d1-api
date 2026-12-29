@@ -247,6 +247,16 @@ function formatarDuracaoSegundos(segundos) {
   return `${mins}min`;
 }
 
+function extrairValorTarifaOSM(tags) {
+  if (!tags || typeof tags !== "object") return 0;
+  const raw = tags.charge || tags["toll:charge"] || tags["fee:amount"] || "";
+  if (!raw) return 0;
+  const match = String(raw).match(/(\d+(?:[.,]\d{1,2})?)/);
+  if (!match) return 0;
+  const val = Number(match[1].replace(",", "."));
+  return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
 async function geocodificarLocalBrasil(entrada) {
   const bruto = String(entrada || "").trim();
   if (!bruto) return null;
@@ -297,7 +307,9 @@ async function geocodificarLocalBrasil(entrada) {
 }
 
 async function detectarPedagiosOverpass(pontosRota, cfg) {
-  const valorMedioPraca = parseNumero(cfg.VALOR_MEDIO_PRACA_PEDAGIO, 11.80);
+  const valorCfg = parseNumero(cfg && cfg.VALOR_MEDIO_PRACA_PEDAGIO, 0);
+  const valorFallbackPraca = valorCfg > 0 ? valorCfg : 11.80;
+
   if (!Array.isArray(pontosRota) || pontosRota.length < 2) {
     return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Sem pedágio na rota" };
   }
@@ -368,52 +380,45 @@ async function detectarPedagiosOverpass(pontosRota, cfg) {
     const pertoDaRota = amostra.some(pt => distanciaMetros(el.lat, el.lon, pt[0], pt[1]) <= 400);
     if (pertoDaRota) {
       const jaContada = pracasEncontradas.some(pr => distanciaMetros(el.lat, el.lon, pr.lat, pr.lon) <= 1000);
-      if (!jaContada) pracasEncontradas.push({ lat: el.lat, lon: el.lon });
+      if (!jaContada) {
+        pracasEncontradas.push({
+          lat: el.lat,
+          lon: el.lon,
+          valorOSM: extrairValorTarifaOSM(el.tags),
+          nome: (el.tags && el.tags.name) ? el.tags.name : ""
+        });
+      }
     }
   }
 
   const pracasIda = pracasEncontradas.length;
   if (pracasIda > 0) {
-    const valorIdaVolta = Number((pracasIda * 2 * valorMedioPraca).toFixed(2));
+    let somaIda = 0;
+    let qtdComPrecoOSM = 0;
+
+    for (const pr of pracasEncontradas) {
+      if (pr.valorOSM > 0) {
+        somaIda += pr.valorOSM;
+        qtdComPrecoOSM += 1;
+      } else {
+        somaIda += valorFallbackPraca;
+      }
+    }
+
+    const valorIdaVolta = Number((somaIda * 2).toFixed(2));
+    const origemDetalhe = qtdComPrecoOSM === pracasIda
+      ? "valores do OpenStreetMap"
+      : (qtdComPrecoOSM > 0
+          ? `${qtdComPrecoOSM} via OSM + média R$ ${valorFallbackPraca.toFixed(2).replace(".", ",")}/praça`
+          : `média R$ ${valorFallbackPraca.toFixed(2).replace(".", ",")}/praça`);
+
     return {
       temPedagio: true,
       pracasIda,
       valorIdaVolta,
-      detalhe: `${pracasIda} praça(s)/trecho via OSM (R$ ${valorMedioPraca.toFixed(2).replace(".", ",")}/praça)`
+      detalhe: `${pracasIda} praça(s)/trecho (${origemDetalhe})`
     };
   }
-
-  return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Sem pedágio na rota" };
-}
-
-    const json = await resp.json();
-    const elementos = Array.isArray(json.elements) ? json.elements : [];
-
-    const amostra = [];
-    const passo = Math.max(1, Math.floor(pontosRota.length / 120));
-    for (let i = 0; i < pontosRota.length; i += passo) amostra.push(pontosRota[i]);
-    amostra.push(pontosRota[pontosRota.length - 1]);
-
-    const pracasEncontradas = [];
-    for (const el of elementos) {
-      const pertoDaRota = amostra.some(pt => distanciaMetros(el.lat, el.lon, pt[0], pt[1]) <= 250);
-      if (pertoDaRota) {
-        const jaContada = pracasEncontradas.some(pr => distanciaMetros(el.lat, el.lon, pr.lat, pr.lon) <= 750);
-        if (!jaContada) pracasEncontradas.push({ lat: el.lat, lon: el.lon });
-      }
-    }
-
-    const pracasIda = pracasEncontradas.length;
-    if (pracasIda > 0) {
-      const valorIdaVolta = Number((pracasIda * 2 * valorMedioPraca).toFixed(2));
-      return {
-        temPedagio: true,
-        pracasIda,
-        valorIdaVolta,
-        detalhe: `${pracasIda} praça(s)/trecho via OSM (R$ ${valorMedioPraca.toFixed(2).replace(".", ",")}/praça)`
-      };
-    }
-  } catch (e) {}
 
   return { temPedagio: false, pracasIda: 0, valorIdaVolta: 0, detalhe: "Sem pedágio na rota" };
 }
@@ -1861,7 +1866,6 @@ async function executarLembretesScheduled(env) {
   const horaAtualNum = Number(mapa.hour || 0);
   const ehQuarta = String(mapa.weekday || "").toLowerCase().startsWith("wed");
 
-  // 1) Resumo semanal toda quarta-feira por volta das 14h (SP)
   if (ehQuarta && horaAtualNum === 14) {
     const chaveSem = `SEMANA_QUA::${hojeISO}`;
     const jaSem = await db.prepare("SELECT chave FROM push_lembretes WHERE chave = ?").bind(chaveSem).first();
@@ -1893,7 +1897,6 @@ async function executarLembretesScheduled(env) {
     }
   }
 
-  // 2) Lembrete 5h antes do evento (todos) e 3h antes da saída (Equipe 1)
   const dtAmanhã = new Date(new Date(`${hojeISO}T12:00:00-03:00`).getTime() + 2 * 86400000).toISOString().slice(0, 10);
   const dtOntem = new Date(new Date(`${hojeISO}T12:00:00-03:00`).getTime() - 86400000).toISOString().slice(0, 10);
 
